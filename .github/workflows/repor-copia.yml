@@ -1,0 +1,178 @@
+name: Repor a cópia de segurança
+
+# ⚠ APAGA OS DADOS de todas as tabelas e põe-nos como estavam na cópia escolhida, e volta
+# a pôr no balde os ficheiros das faturas que lá estavam. É o que se faz num dia mau
+# (faturas apagadas por engano, dados estragados), e também serve de ensaio.
+#
+# Só repõe DADOS: as tabelas, as proteções (RLS), as funções e os gatilhos ficam como
+# estão. As contas de acesso (Authentication → Users) também não são tocadas. Ficheiros
+# que estejam no balde mas não na cópia ficam onde estão.
+#
+# Travas: só corre à mão, e só depois de se escrever REPOR na caixa de confirmação.
+# Nunca mostra dados: só números e mensagens de erro sem valores.
+on:
+  workflow_dispatch:
+    inputs:
+      confirmacao:
+        description: 'Escreve REPOR para confirmar que os dados vão ser apagados'
+        required: true
+        default: ''
+      execucao:
+        description: 'Número da execução da "Cópia de segurança" a usar (vazio = a mais recente)'
+        required: false
+        default: ''
+
+jobs:
+  repor:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # para ir buscar a cópia a outra execução
+
+    steps:
+      - name: Confirmar
+        shell: bash
+        env:
+          CONFIRMACAO: ${{ inputs.confirmacao }}
+          EXECUCAO: ${{ inputs.execucao }}
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          COPIA_PASSWORD: ${{ secrets.COPIA_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          if [ "$CONFIRMACAO" != "REPOR" ]; then
+            echo "::error::Escreve REPOR na caixa de confirmação para esta ação correr."
+            exit 1
+          fi
+          if [ -n "$EXECUCAO" ] && ! [[ "$EXECUCAO" =~ ^[0-9]+$ ]]; then
+            echo "::error::O número da execução só pode ter algarismos (está no endereço da página da execução)."
+            exit 1
+          fi
+          for NOME in SUPABASE_DB_URL COPIA_PASSWORD VITE_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+            if [ -z "${!NOME}" ]; then echo "::error::Falta o segredo $NOME."; exit 1; fi
+          done
+
+      - name: Instalar o psql 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+
+      - name: Ir buscar a cópia e destrancá-la
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXECUCAO: ${{ inputs.execucao }}
+          COPIA_PASSWORD: ${{ secrets.COPIA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [ -z "$EXECUCAO" ]; then
+            EXECUCAO=$(gh run list --workflow copia.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          fi
+          if [ -z "$EXECUCAO" ]; then echo "::error::Ainda não há nenhuma cópia."; exit 1; fi
+          gh run download "$EXECUCAO" --dir "$RUNNER_TEMP/descarga"
+          FICHEIRO=$(find "$RUNNER_TEMP/descarga" -name '*.tar.gz.gpg' | head -1)
+          if [ -z "$FICHEIRO" ]; then echo "::error::A execução $EXECUCAO não tem nenhuma cópia lá dentro."; exit 1; fi
+          echo "Cópia usada: $(basename "$FICHEIRO")"
+          printf '%s' "$COPIA_PASSWORD" | gpg --batch --quiet --pinentry-mode loopback \
+            --passphrase-fd 0 --decrypt "$FICHEIRO" | tar -xz -C "$RUNNER_TEMP"
+          /usr/lib/postgresql/17/bin/pg_restore --list "$RUNNER_TEMP/copia/base.dump" | grep -q 'TABLE DATA public invoices'
+
+      - name: Repor os dados
+        shell: bash
+        env:
+          DESTINO: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          PSQL=/usr/lib/postgresql/17/bin/psql
+          DADOS="$RUNNER_TEMP/dados.sql"
+          /usr/lib/postgresql/17/bin/pg_restore --data-only --no-owner \
+            --file="$DADOS" "$RUNNER_TEMP/copia/base.dump"
+
+          # Quantas linhas traz a cópia, tabela a tabela.
+          awk '/^COPY "public"\./ { split($2, p, "."); t = p[2]; gsub(/"/, "", t); n[t] = 0; dentro = 1; next }
+               dentro && /^\\\.$/ { dentro = 0; next }
+               dentro { n[t]++ }
+               END { for (t in n) print t, n[t] }' "$DADOS" | sort > "$RUNNER_TEMP/esperado.txt"
+
+          # Esvaziar as tabelas que vêm na cópia e encher com o que lá está, tudo de uma vez:
+          # se alguma coisa falhar, a base fica exatamente como estava antes.
+          # O modo "replica" deixa carregar as tabelas por qualquer ordem sem os gatilhos
+          # nem as chaves estrangeiras se queixarem a meio.
+          TABELAS=$(awk '{ printf "%s\"public\".\"%s\"", (NR > 1 ? ", " : ""), $1 }' "$RUNNER_TEMP/esperado.txt")
+          {
+            echo "SET session_replication_role = replica;"
+            echo "TRUNCATE $TABELAS;"
+          } > "$RUNNER_TEMP/antes.sql"
+
+          if ! $PSQL "$DESTINO" -Xq -v ON_ERROR_STOP=1 -v VERBOSITY=terse --single-transaction \
+                -f "$RUNNER_TEMP/antes.sql" -f "$DADOS" > /dev/null 2> "$RUNNER_TEMP/erros.txt"; then
+            echo "::error::A reposição falhou (a base de dados ficou como estava):"
+            sed -E 's/"[^"]*"/"…"/g; s/\([^)]*\)/(…)/g' "$RUNNER_TEMP/erros.txt" | head -5
+            exit 1
+          fi
+          rm -f "$DADOS"
+
+          # Conferir.
+          FALHOU=0
+          echo "Tabela                    Na cópia   Reposto"
+          while read -r TABELA ESPERADO; do
+            REPOSTO=$($PSQL "$DESTINO" -XAtq -c "SELECT count(*) FROM public.\"$TABELA\"")
+            MARCA="ok"; [ "$ESPERADO" != "$REPOSTO" ] && { MARCA="DIFERENTE"; FALHOU=1; }
+            printf '%-24s %9s %9s   %s\n' "$TABELA" "$ESPERADO" "$REPOSTO" "$MARCA"
+          done < "$RUNNER_TEMP/esperado.txt"
+
+          if [ "$FALHOU" = "1" ]; then
+            echo "::error::A reposição dos dados não bateu certo."
+            exit 1
+          fi
+
+      - name: Repor os ficheiros das faturas
+        shell: bash
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BALDE: invoices
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/copia/ficheiros" <<'PY'
+          import mimetypes, os, sys, urllib.error, urllib.parse, urllib.request
+
+          base = os.environ['VITE_SUPABASE_URL'].rstrip('/')
+          chave = os.environ['SUPABASE_SERVICE_ROLE_KEY']
+          balde = os.environ['BALDE']
+          origem = sys.argv[1]
+
+          repostos = falhados = 0
+          for pasta, _, ficheiros in os.walk(origem):
+              for ficheiro in ficheiros:
+                  caminho = os.path.join(pasta, ficheiro)
+                  nome = os.path.relpath(caminho, origem).replace(os.sep, '/')
+                  tipo = mimetypes.guess_type(nome)[0] or 'application/octet-stream'
+                  url = f"{base}/storage/v1/object/{balde}/{urllib.parse.quote(nome)}"
+                  with open(caminho, 'rb') as f:
+                      conteudo = f.read()
+                  pedido = urllib.request.Request(url, data=conteudo, method='POST', headers={
+                      'Authorization': f'Bearer {chave}', 'apikey': chave,
+                      'Content-Type': tipo, 'x-upsert': 'true',
+                  })
+                  try:
+                      urllib.request.urlopen(pedido, timeout=120).close()
+                      repostos += 1
+                  except urllib.error.HTTPError as e:
+                      falhados += 1
+                      print(f"::warning::Um ficheiro não foi reposto (HTTP {e.code}).")
+                  except Exception as e:
+                      falhados += 1
+                      print(f"::warning::Um ficheiro não foi reposto ({type(e).__name__}).")
+
+          print(f"Ficheiros: {repostos} repostos, {falhados} falharam.")
+          if falhados:
+              print("::error::Nem todos os ficheiros foram repostos. Os dados já estão repostos; podes correr isto outra vez.")
+              sys.exit(1)
+          PY
+          echo "Reposto por inteiro."

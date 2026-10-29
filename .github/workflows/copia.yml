@@ -1,0 +1,173 @@
+name: Cópia de segurança
+
+# Todas as noites copia a base de dados (estrutura + dados do esquema public) e os
+# ficheiros das faturas (bucket "invoices"), tranca tudo com COPIA_PASSWORD e guarda nos
+# artefactos desta execução durante 7 dias. O repositório é público: sem a palavra-passe,
+# o ficheiro não se lê, e os registos nunca mostram nomes nem valores, só números.
+# Como abrir ou repor uma cópia: ver RECUPERAR.md.
+on:
+  schedule:
+    - cron: '0 3 * * *' # 03:00 UTC (04:00 em Portugal no verão)
+  workflow_dispatch:
+
+jobs:
+  copia:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Confirmar que os segredos existem
+        shell: bash
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          COPIA_PASSWORD: ${{ secrets.COPIA_PASSWORD }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          FALTAM=""
+          for NOME in SUPABASE_DB_URL COPIA_PASSWORD VITE_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+            [ -z "${!NOME}" ] && FALTAM="$FALTAM $NOME"
+          done
+          if [ -n "$FALTAM" ]; then
+            echo "::error::Faltam segredos no GitHub:$FALTAM (Settings → Secrets and variables → Actions)."
+            exit 1
+          fi
+          if [[ "$SUPABASE_DB_URL" != postgresql://* ]]; then
+            echo "::error::SUPABASE_DB_URL tem de começar por postgresql:// (a ligação 'Session pooler' do Supabase)."
+            exit 1
+          fi
+          # A ligação direta (db.xxx.supabase.co) só tem IPv6, que o GitHub não tem.
+          if [[ "$SUPABASE_DB_URL" != *pooler.supabase.com* ]]; then
+            echo "::error::SUPABASE_DB_URL tem de ser a ligação 'Session pooler' (termina em pooler.supabase.com), não a 'Direct connection'."
+            exit 1
+          fi
+          if [[ "$SUPABASE_DB_URL" == *YOUR-PASSWORD* ]]; then
+            echo "::error::Em SUPABASE_DB_URL falta trocar [YOUR-PASSWORD] pela palavra-passe da base de dados."
+            exit 1
+          fi
+          # Enganos comuns ao colar o endereço (nunca se mostra o valor, só o que está mal).
+          RESTO="${SUPABASE_DB_URL#postgresql://}"
+          UTILIZADOR="${RESTO%%:*}"
+          PASSE="${RESTO#*:}"; PASSE="${PASSE%@*}"
+          if [[ "$UTILIZADOR" != postgres.* ]]; then
+            echo "::error::O utilizador no endereço tem de ser 'postgres.' seguido do código do projeto (como vem no Session pooler)."
+            exit 1
+          fi
+          if [[ "$PASSE" == \[* || "$PASSE" == *\] ]]; then
+            echo "::error::A palavra-passe ficou entre [ ]: tira os parênteses retos."
+            exit 1
+          fi
+          if [[ "$SUPABASE_DB_URL" =~ [[:space:]] ]]; then
+            echo "::error::O endereço tem espaços ou uma mudança de linha: volta a colá-lo sem nada a mais."
+            exit 1
+          fi
+          if [[ "$PASSE" == *[@#/?%]* ]]; then
+            echo "::error::A palavra-passe tem símbolos (@ # / ? %) que baralham o endereço: usa só letras e números."
+            exit 1
+          fi
+
+      # O pg_dump tem de ser da mesma versão do Postgres do Supabase (17) ou mais nova.
+      - name: Instalar o pg_dump 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSo /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+
+      - name: Copiar a base de dados
+        shell: bash
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/copia/ficheiros"
+
+          # A cópia em claro só existe dentro desta máquina, e é apagada no fim.
+          /usr/lib/postgresql/17/bin/pg_dump "$SUPABASE_DB_URL" \
+            --format=custom --schema=public --no-owner --no-privileges --quote-all-identifiers \
+            --file="$RUNNER_TEMP/copia/base.dump"
+
+          # Sem as faturas lá dentro, algo correu mal: melhor falhar do que guardar lixo.
+          /usr/lib/postgresql/17/bin/pg_restore --list "$RUNNER_TEMP/copia/base.dump" | grep -q 'TABLE DATA public invoices'
+          echo "Tamanho da base de dados: $(du -h "$RUNNER_TEMP/copia/base.dump" | cut -f1)"
+
+      - name: Copiar os ficheiros das faturas
+        shell: bash
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BALDE: invoices
+        run: |
+          set -euo pipefail
+          umask 077
+          /usr/lib/postgresql/17/bin/psql "$SUPABASE_DB_URL" -XAtq -v ON_ERROR_STOP=1 \
+            -c "SELECT name FROM storage.objects WHERE bucket_id = '$BALDE' ORDER BY name" \
+            > "$RUNNER_TEMP/copia/ficheiros.txt"
+
+          python3 - "$RUNNER_TEMP/copia/ficheiros.txt" "$RUNNER_TEMP/copia/ficheiros" <<'PY'
+          import os, shutil, sys, urllib.error, urllib.parse, urllib.request
+
+          base = os.environ['VITE_SUPABASE_URL'].rstrip('/')
+          chave = os.environ['SUPABASE_SERVICE_ROLE_KEY']
+          balde = os.environ['BALDE']
+          lista, destino = sys.argv[1], sys.argv[2]
+          nomes = [l.rstrip('\n') for l in open(lista, encoding='utf-8') if l.strip()]
+
+          copiados = falhados = 0
+          for nome in nomes:
+              if nome.startswith('/') or '..' in nome.split('/'):
+                  falhados += 1
+                  continue
+              url = f"{base}/storage/v1/object/{balde}/{urllib.parse.quote(nome)}"
+              pedido = urllib.request.Request(url, headers={'Authorization': f'Bearer {chave}', 'apikey': chave})
+              caminho = os.path.join(destino, nome)
+              os.makedirs(os.path.dirname(caminho), exist_ok=True)
+              try:
+                  with urllib.request.urlopen(pedido, timeout=120) as resposta, open(caminho, 'wb') as f:
+                      shutil.copyfileobj(resposta, f)
+                  copiados += 1
+              except urllib.error.HTTPError as e:
+                  falhados += 1
+                  print(f"::warning::Um ficheiro não veio (HTTP {e.code}).")
+              except Exception as e:
+                  falhados += 1
+                  print(f"::warning::Um ficheiro não veio ({type(e).__name__}).")
+
+          print(f"Ficheiros: {len(nomes)} no balde, {copiados} copiados, {falhados} falharam.")
+          # Se nenhum veio, a chave ou o endereço estão mal: não vale a pena guardar a cópia.
+          if nomes and copiados == 0:
+              print("::error::Não consegui copiar nenhum ficheiro: confirma SUPABASE_SERVICE_ROLE_KEY e VITE_SUPABASE_URL.")
+              sys.exit(1)
+          PY
+          echo "Tamanho dos ficheiros: $(du -sh "$RUNNER_TEMP/copia/ficheiros" | cut -f1)"
+
+      - name: Trancar
+        shell: bash
+        env:
+          COPIA_PASSWORD: ${{ secrets.COPIA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          NOME="gestaofaturas-$(date -u +%Y-%m-%d)"
+          echo "NOME=$NOME" >> "$GITHUB_ENV"
+          mkdir -p saida
+
+          tar -czf "$RUNNER_TEMP/copia.tar.gz" -C "$RUNNER_TEMP" copia
+          rm -rf "$RUNNER_TEMP/copia"
+          printf '%s' "$COPIA_PASSWORD" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --output "saida/$NOME.tar.gz.gpg" "$RUNNER_TEMP/copia.tar.gz"
+          rm -f "$RUNNER_TEMP/copia.tar.gz"
+          echo "Tamanho da cópia trancada: $(du -h "saida/$NOME.tar.gz.gpg" | cut -f1)"
+
+      - name: Guardar (7 dias)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NOME }}
+          path: saida/
+          retention-days: 7
+          if-no-files-found: error
